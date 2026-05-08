@@ -80,12 +80,12 @@ class HybridMCTSDDQNTrainer:
     def __init__(
         self,
         difficulty: int = 1,
-        reward_scheme: str = "kill_penalty",
+        reward_scheme: str = "wave_bonus",
         reward_kwargs: Optional[dict] = None,
         hidden_dim: int = 256,
         num_res_blocks: int = 4,
-        num_simulations: int = 50,
-        c_puct: float = 1.5,
+        num_simulations: int = 15,
+        c_puct: float = 50.0,
         temperature: float = 1.0,
         temperature_decay: float = 0.995,
         lr: float = 1e-4,
@@ -93,9 +93,9 @@ class HybridMCTSDDQNTrainer:
         batch_size: int = 256,
         buffer_size: int = 100_000,
         target_update_freq: int = 1000,
-        epsilon_start: float = 1.0,
+        epsilon_start: float = 0.9,
         epsilon_end: float = 0.05,
-        epsilon_decay_steps: int = 50_000,
+        epsilon_decay_steps: int = 200_000,
         mcts_policy_weight: float = 1.0,
         eval_freq: int = 50,
         eval_episodes: int = 10,
@@ -159,13 +159,15 @@ class HybridMCTSDDQNTrainer:
         # Replay buffer
         self.replay_buffer = PrioritizedReplayBuffer(capacity=buffer_size, seed=seed)
 
-        # MCTS
         self.mcts = MCTS(
             network=self.policy_value_net,
             num_simulations=num_simulations,
             c_puct=c_puct,
             temperature=temperature,
         )
+
+        # Persistent environment
+        self.env, self.base_env = self._make_env()
 
         # Logging
         self.total_steps = 0
@@ -230,7 +232,9 @@ class HybridMCTSDDQNTrainer:
             # --- Train on replay buffer ---
             train_metrics = {}
             if self.replay_buffer.is_ready:
-                train_metrics = self._train_step()
+                n_updates = max(1, episode_data["length"] // 75)
+                for _ in range(n_updates):
+                    train_metrics = self._train_step()
 
             # --- Target network update ---
             if self.total_steps % self.target_update_freq == 0:
@@ -291,9 +295,9 @@ class HybridMCTSDDQNTrainer:
                     self._save_checkpoint("best")
 
             # --- Periodic checkpoint ---
-            # --- Periodic checkpoint ---
-            self._save_checkpoint(f"ep{self.total_episodes}")
-            self._save_logs()
+            if self.total_episodes % 5 == 0:
+                self._save_checkpoint(f"ep{self.total_episodes}")
+                self._save_logs()
 
         # Save final
         self._save_checkpoint("final")
@@ -306,8 +310,7 @@ class HybridMCTSDDQNTrainer:
         Returns:
             Dict with episode statistics.
         """
-        env, base_env = self._make_env()
-        obs, info = env.reset(seed=self.seed + self.total_episodes)
+        obs, info = self.env.reset(seed=self.seed + self.total_episodes)
 
         total_reward = 0.0
         transitions = []
@@ -315,15 +318,15 @@ class HybridMCTSDDQNTrainer:
         step = 0
 
         while not done and step < max_steps:
-            action_mask = base_env.get_action_mask()
+            action_mask = self.base_env.get_action_mask()
 
-            # Use MCTS for action selection (with some epsilon exploration)
+            # Use MCTS every 3rd step to balance quality vs speed
             epsilon = self._get_epsilon()
-            use_mcts = np.random.random() > epsilon * 0.5  # Mostly use MCTS
+            use_mcts = (self.total_steps > 5000) and (step % 5 == 0)
 
             if use_mcts and self.num_simulations > 0:
                 # MCTS search
-                mcts_policy, mcts_value = self.mcts.search(base_env.engine)
+                mcts_policy, mcts_value = self.mcts.search(self.base_env.engine)
 
                 # Sample action from MCTS policy
                 if self.mcts.temperature < 0.1:
@@ -337,7 +340,7 @@ class HybridMCTSDDQNTrainer:
                 mcts_value = None
 
             # Execute action
-            next_obs, reward, terminated, truncated, info = env.step(action)
+            next_obs, reward, terminated, truncated, info = self.env.step(action)
             done = terminated or truncated
             total_reward += reward
 
@@ -351,6 +354,7 @@ class HybridMCTSDDQNTrainer:
                 action_mask=action_mask.copy(),
                 mcts_policy=mcts_policy,
                 mcts_value=mcts_value,
+                next_action_mask=self.base_env.get_action_mask().copy(),
             )
             transitions.append(transition)
 
@@ -360,8 +364,6 @@ class HybridMCTSDDQNTrainer:
 
         # Push to replay buffer
         self.replay_buffer.push_many(transitions)
-
-        env.close()
 
         return {
             "total_reward": total_reward,
@@ -378,6 +380,9 @@ class HybridMCTSDDQNTrainer:
         Returns:
             Dict with loss metrics.
         """
+        self.policy_value_net.train()
+        self.online_q_net.train()
+
         batch = self.replay_buffer.sample_numpy(self.batch_size)
 
         obs_t = torch.FloatTensor(batch["obs"])
@@ -386,6 +391,10 @@ class HybridMCTSDDQNTrainer:
         next_obs_t = torch.FloatTensor(batch["next_obs"])
         dones_t = torch.FloatTensor(batch["dones"])
         masks_t = torch.BoolTensor(batch["action_masks"])
+
+        next_masks_t = None
+        if "next_action_masks" in batch:
+            next_masks_t = torch.BoolTensor(batch["next_action_masks"])
 
         weights = torch.ones(self.batch_size)
         if "weights" in batch:
@@ -398,9 +407,9 @@ class HybridMCTSDDQNTrainer:
 
         # Double DQN: use online net to select actions, target net to evaluate
         with torch.no_grad():
-            next_q_online = self.online_q_net(next_obs_t)
+            next_q_online = self.online_q_net(next_obs_t, next_masks_t)
             next_actions = next_q_online.argmax(dim=1)
-            next_q_target = self.target_q_net(next_obs_t)
+            next_q_target = self.target_q_net(next_obs_t, next_masks_t)
             next_q_values = next_q_target.gather(1, next_actions.unsqueeze(1)).squeeze(1)
 
             # Bellman target
@@ -437,8 +446,8 @@ class HybridMCTSDDQNTrainer:
             # Value loss: Huber (Smooth L1) with DDQN target (uses DDQN's better value estimates)
             with torch.no_grad():
                 value_targets = target_q.unsqueeze(1)
-                # Normalize to [-1, 1]
-                value_targets = torch.clamp(value_targets / 200.0, -1.0, 1.0)
+                # Normalize using large divisor
+                value_targets = torch.clamp(value_targets / 5000.0, -1.0, 1.0)
 
             value_loss = F.smooth_l1_loss(values, value_targets)
 
@@ -466,21 +475,19 @@ class HybridMCTSDDQNTrainer:
         Returns:
             Dict with evaluation metrics.
         """
-        env, base_env = self._make_env()
-
         rewards = []
         victories = 0
         total_kills = 0
 
         for ep in range(self.eval_episodes):
-            obs, info = env.reset(seed=self.seed + 100000 + ep)
+            obs, info = self.env.reset(seed=self.seed + 100000 + ep)
             total_reward = 0.0
             done = False
 
             while not done:
-                mask = base_env.get_action_mask()
+                mask = self.base_env.get_action_mask()
                 action = self.online_q_net.predict_action(obs, mask, epsilon=0.0)
-                obs, reward, terminated, truncated, info = env.step(action)
+                obs, reward, terminated, truncated, info = self.env.step(action)
                 done = terminated or truncated
                 total_reward += reward
 
@@ -488,8 +495,6 @@ class HybridMCTSDDQNTrainer:
             if info.get("victory", False):
                 victories += 1
             total_kills += info.get("zombies_killed", 0)
-
-        env.close()
 
         return {
             "episode": self.total_episodes,

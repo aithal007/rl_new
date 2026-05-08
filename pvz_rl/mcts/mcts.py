@@ -92,8 +92,8 @@ class MCTS:
         self,
         network,
         num_simulations: int = 50,
-        c_puct: float = 1.5,
-        dirichlet_alpha: float = 0.3,
+        c_puct: float = 200.0,
+        dirichlet_alpha: float = 0.2,
         dirichlet_epsilon: float = 0.25,
         temperature: float = 1.0,
     ):
@@ -124,9 +124,11 @@ class MCTS:
         self._expand(root)
 
         # Add Dirichlet noise to root priors for exploration
-        if self.dirichlet_alpha > 0:
-            noise = np.random.dirichlet(
-                [self.dirichlet_alpha] * root.n_actions
+        if self.dirichlet_alpha > 0 and root.action_mask.any():
+            valid_count = int(root.action_mask.sum())
+            noise = np.zeros(root.n_actions, dtype=np.float32)
+            noise[root.action_mask] = np.random.dirichlet(
+                [self.dirichlet_alpha] * valid_count
             )
             root.prior = (
                 (1 - self.dirichlet_epsilon) * root.prior
@@ -178,7 +180,11 @@ class MCTS:
 
         # --- Extract policy from visit counts ---
         policy = self._get_policy(root)
-        root_value = root.q_values()[root.action_mask].mean() if root.action_mask.any() else 0.0
+        if root.action_mask.any():
+            best_action = np.argmax(root.visit_count)
+            root_value = float(root.q_values()[best_action])
+        else:
+            root_value = 0.0
 
         return policy, root_value
 

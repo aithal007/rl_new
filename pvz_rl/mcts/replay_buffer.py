@@ -29,6 +29,7 @@ class Transition:
     action_mask: np.ndarray   # valid action mask at time t
     mcts_policy: Optional[np.ndarray] = None  # MCTS improved policy
     mcts_value: Optional[float] = None         # MCTS value estimate
+    next_action_mask: Optional[np.ndarray] = None  # valid action mask at time t+1
 
 
 class ReplayBuffer:
@@ -89,6 +90,10 @@ class ReplayBuffer:
             "action_masks": action_masks,
         }
 
+        has_next_masks = all(t.next_action_mask is not None for t in batch)
+        if has_next_masks:
+            result["next_action_masks"] = np.array([t.next_action_mask for t in batch], dtype=bool)
+
         # MCTS data (may not be present for all transitions)
         # Only include if ALL transitions in the batch have MCTS data
         has_policies = all(t.mcts_policy is not None for t in batch)
@@ -137,11 +142,13 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         super().__init__(capacity, seed)
         self.alpha = alpha
         self.beta = beta
-        self.priorities: deque[float] = deque(maxlen=capacity)
+        self.priorities: list[float] = []
         self._max_priority = 1.0
 
     def push(self, transition: Transition):
         """Add transition with max priority."""
+        if len(self.buffer) == self.buffer.maxlen:
+            self.priorities.pop(0)  # drop oldest
         super().push(transition)
         self.priorities.append(self._max_priority)
 
@@ -150,14 +157,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         n = len(self.buffer)
         batch_size = min(batch_size, n)
 
-        # Ensure priorities are in sync (defensive)
-        while len(self.priorities) < n:
-            self.priorities.append(self._max_priority)
-        while len(self.priorities) > n:
-            self.priorities.popleft()
-
         # Compute sampling probabilities
-        priorities = np.array(list(self.priorities), dtype=np.float32)
+        priorities = np.array(self.priorities, dtype=np.float32)
         probs = priorities ** self.alpha
         total = probs.sum()
         if total == 0:
@@ -192,10 +193,20 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             "indices": indices,
         }
 
+        has_next_masks = all(t.next_action_mask is not None for t in batch)
+        if has_next_masks:
+            result["next_action_masks"] = np.array([t.next_action_mask for t in batch], dtype=bool)
+
         has_policies = all(t.mcts_policy is not None for t in batch)
         if has_policies:
             result["mcts_policies"] = np.array(
                 [t.mcts_policy for t in batch], dtype=np.float32
+            )
+
+        has_values = all(t.mcts_value is not None for t in batch)
+        if has_values:
+            result["mcts_values"] = np.array(
+                [t.mcts_value for t in batch], dtype=np.float32
             )
 
         return result

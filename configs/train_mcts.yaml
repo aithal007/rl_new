@@ -6,8 +6,8 @@ difficulty: 1
 reward_scheme: wave_bonus     # sparse, kill_penalty, wave_bonus, time_penalty, potential
 
 # MCTS Parameters
-num_simulations: 50           # tree search rollouts per decision (10-200)
-c_puct: 1.5                  # PUCT exploration constant
+num_simulations: 15           # tree search rollouts per decision (10-200)
+c_puct: 50.0                  # PUCT exploration constant
 temperature: 1.0              # initial action selection temperature
 temperature_decay: 0.995      # temperature decay per episode
 
@@ -19,9 +19,9 @@ buffer_size: 100000           # replay buffer capacity
 target_update_freq: 1000      # steps between target net sync
 
 # Exploration
-epsilon_start: 1.0
+epsilon_start: 0.9
 epsilon_end: 0.05
-epsilon_decay_steps: 50000
+epsilon_decay_steps: 200000
 
 # Network Architecture
 hidden_dim: 256               # hidden layer width

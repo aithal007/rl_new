@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 import gymnasium as gym
 import numpy as np
+from pvz_rl.sim.constants import COLS, PlantType
 
 
 class RewardScheme(str, Enum):
@@ -33,13 +34,13 @@ class RewardConfig:
     scheme: RewardScheme = RewardScheme.KILL_PENALTY
 
     # ── Terminal rewards ──
-    win_reward: float = 20000.0
-    loss_penalty: float = 300.0
+    win_reward: float = 50000.0
+    loss_penalty: float = 100.0
 
     # ── Per-event base rewards ──
-    alpha: float = 100.0       # per zombie killed
+    alpha: float = 150.0       # per zombie killed
     beta: float = 10.0        # penalty per plant completely destroyed
-    delta: float = 300.0      # penalty on the game-over step
+    delta: float = 150.0      # penalty on the game-over step
     eta: float = 30.0         # bonus per wave cleared
 
     # ── Dense ACTION rewards ──
@@ -47,7 +48,11 @@ class RewardConfig:
     sun_reward: float = 2.0             # per point of sun collected (Sunflowers)
     plant_damage_penalty: float = 0.0   # Set to 0! A Wallnut taking damage is doing its job, don't penalize it!
     lane_wasting_penalty: float = 25.0  # Penalty for placing shooters in rows with no zombies
-    alive_zombie_penalty: float = 0.5   # Penalty per tick per zombie alive
+    alive_zombie_penalty: float = 0.1   # Penalty per tick per zombie alive
+
+    # ── Plant placement shaping ──
+    no_zombie_plant_penalty: float = 5.0          # Any plant placed before zombies appear
+    no_zombie_non_sunflower_penalty: float = 40.0  # Extra penalty for non-sunflowers before zombies
 
     # ── Time / Potential ──
     tau: float = 0.0
@@ -69,6 +74,8 @@ class RewardShaperWrapper(gym.Wrapper):
         self._prev_wasted_placements: int = 0
         # For tracking plant HP loss
         self._prev_total_plant_hp: int = 0
+        # For tracking new placements
+        self._prev_grid: dict[tuple[int, int], int] = {}
 
     def reset(self, *, seed=None, options=None):
         obs, info = self.env.reset(seed=seed, options=options)
@@ -82,6 +89,7 @@ class RewardShaperWrapper(gym.Wrapper):
         
         game_state = self._get_game_state()
         self._prev_total_plant_hp = sum(p.hp for p in game_state.plants if p.hp > 0) if game_state else 0
+        self._prev_grid = self._snapshot_grid(game_state)
         
         return obs, info
 
@@ -125,6 +133,17 @@ class RewardShaperWrapper(gym.Wrapper):
         # Count alive zombies for penalty
         alive_zombies_count = len([z for z in game_state.zombies if z.hp > 0]) if game_state else 0
 
+        # Track newly placed plants by comparing grid snapshots
+        cur_grid = self._snapshot_grid(game_state)
+        prev_positions = set(self._prev_grid.keys())
+        cur_positions = set(cur_grid.keys())
+        new_positions = cur_positions - prev_positions
+        new_plants_total = len(new_positions)
+        new_non_sunflower = 0
+        for pos in new_positions:
+            if cur_grid[pos] != PlantType.SUNFLOWER:
+                new_non_sunflower += 1
+
         reward = 0.0
 
         if cfg.scheme == RewardScheme.SPARSE:
@@ -135,27 +154,67 @@ class RewardShaperWrapper(gym.Wrapper):
 
         elif cfg.scheme == RewardScheme.KILL_PENALTY:
             reward = self._base_reward(
-                new_kills, new_losses, new_sun_collected, new_projectile_hits, new_wasted_placements, new_hp_lost, is_game_over, is_victory
+                new_kills,
+                new_losses,
+                new_sun_collected,
+                new_projectile_hits,
+                new_wasted_placements,
+                new_hp_lost,
+                new_plants_total,
+                new_non_sunflower,
+                alive_zombies_count == 0,
+                is_game_over,
+                is_victory,
             )
             reward -= alive_zombies_count * cfg.alive_zombie_penalty
 
         elif cfg.scheme == RewardScheme.WAVE_BONUS:
             reward = self._base_reward(
-                new_kills, new_losses, new_sun_collected, new_projectile_hits, new_wasted_placements, new_hp_lost, is_game_over, is_victory
+                new_kills,
+                new_losses,
+                new_sun_collected,
+                new_projectile_hits,
+                new_wasted_placements,
+                new_hp_lost,
+                new_plants_total,
+                new_non_sunflower,
+                alive_zombies_count == 0,
+                is_game_over,
+                is_victory,
             )
             reward += cfg.eta * max(new_waves, 0)
             reward -= alive_zombies_count * cfg.alive_zombie_penalty
 
         elif cfg.scheme == RewardScheme.TIME_PENALTY:
             reward = self._base_reward(
-                new_kills, new_losses, new_sun_collected, new_projectile_hits, new_wasted_placements, new_hp_lost, is_game_over, is_victory
+                new_kills,
+                new_losses,
+                new_sun_collected,
+                new_projectile_hits,
+                new_wasted_placements,
+                new_hp_lost,
+                new_plants_total,
+                new_non_sunflower,
+                alive_zombies_count == 0,
+                is_game_over,
+                is_victory,
             )
             reward -= cfg.tau
             reward -= alive_zombies_count * cfg.alive_zombie_penalty
 
         elif cfg.scheme == RewardScheme.POTENTIAL:
             reward = self._base_reward(
-                new_kills, new_losses, new_sun_collected, new_projectile_hits, new_wasted_placements, new_hp_lost, is_game_over, is_victory
+                new_kills,
+                new_losses,
+                new_sun_collected,
+                new_projectile_hits,
+                new_wasted_placements,
+                new_hp_lost,
+                new_plants_total,
+                new_non_sunflower,
+                alive_zombies_count == 0,
+                is_game_over,
+                is_victory,
             )
             cur_potential = self._compute_potential()
             if not terminated:
@@ -173,6 +232,7 @@ class RewardShaperWrapper(gym.Wrapper):
         self._prev_wasted_placements = cur_wasted_placements
         self._prev_wave_idx = cur_wave_idx
         self._prev_total_plant_hp = cur_total_plant_hp
+        self._prev_grid = cur_grid
 
         return reward
 
@@ -184,6 +244,9 @@ class RewardShaperWrapper(gym.Wrapper):
         new_projectile_hits: int,
         new_wasted_placements: int,
         new_hp_lost: int,
+        new_plants_total: int,
+        new_non_sunflower: int,
+        no_zombies_present: bool,
         is_game_over: bool,
         is_victory: bool,
     ) -> float:
@@ -199,6 +262,10 @@ class RewardShaperWrapper(gym.Wrapper):
         reward -= cfg.plant_damage_penalty * new_hp_lost
         reward -= cfg.lane_wasting_penalty * new_wasted_placements
 
+        if no_zombies_present and new_plants_total > 0:
+            reward -= cfg.no_zombie_plant_penalty * new_plants_total
+            reward -= cfg.no_zombie_non_sunflower_penalty * new_non_sunflower
+
         if is_game_over:
             reward -= cfg.delta
         if is_victory:
@@ -206,11 +273,15 @@ class RewardShaperWrapper(gym.Wrapper):
 
         return reward
 
+    def _snapshot_grid(self, game_state) -> dict[tuple[int, int], int]:
+        if game_state is None:
+            return {}
+        return {pos: plant.ptype for pos, plant in game_state.grid.items() if plant.hp > 0}
+
     def _compute_potential(self) -> float:
         game_state = self._get_game_state()
         if game_state is None:
             return 0.0
-        from pvz_rl.sim.constants import COLS
         if len(game_state.zombies) == 0:
             return self.config.kappa * float(COLS)
         distances = [z.x for z in game_state.zombies if z.hp > 0]

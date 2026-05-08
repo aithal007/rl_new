@@ -55,12 +55,13 @@ class SimulatorWrapper:
         return copy.deepcopy(engine)
 
     @staticmethod
-    def simulate_action(engine: PvZEngine, action: int) -> tuple[GameState, float]:
-        """Apply an action to an engine and advance one tick.
+    def simulate_action(engine: PvZEngine, action: int, steps_per_node: int = 3) -> tuple[GameState, float]:
+        """Apply an action to an engine and advance multiple ticks.
 
         Args:
             engine: A (cloned) PvZEngine instance
             action: Discrete action index (0=noop, 1..315=place plant)
+            steps_per_node: Number of game ticks to simulate per tree expansion
 
         Returns:
             state: Updated GameState
@@ -84,7 +85,10 @@ class SimulatorWrapper:
                 engine.try_plant(ptype, row, col)
 
         # Advance simulation
-        engine.step()
+        for _ in range(steps_per_node):
+            engine.step()
+            if engine.state.game_over or engine.state.victory:
+                break
 
         # Simple reward: score delta
         reward = float(engine.state.score - prev_score)

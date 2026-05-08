@@ -80,13 +80,15 @@ class PvZDualNet(nn.Module):
             nn.Linear(hidden_dim, action_dim),
         )
 
-        # Value head: outputs scalar V(s) ∈ [-1, 1]
+        # Value head: outputs scalar V(s) (unbounded)
         self.value_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.SiLU(),
             nn.Linear(hidden_dim // 2, 1),
-            nn.Tanh(),
         )
+
+        nn.init.uniform_(self.value_head[-1].weight, -0.01, 0.01)
+        nn.init.zeros_(self.value_head[-1].bias)
 
     def forward(
         self, obs: torch.Tensor, action_mask: Optional[torch.Tensor] = None
