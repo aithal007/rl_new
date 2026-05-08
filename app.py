@@ -23,6 +23,7 @@ TRAIN_PROCESS: subprocess.Popen | None = None
 READER_THREAD: threading.Thread | None = None
 LOG_BUFFER: list[str] = []
 LOG_LOCK = threading.Lock()
+HAS_TIMER = hasattr(gr, "Timer")
 
 
 def _ensure_dirs() -> None:
@@ -152,6 +153,7 @@ with gr.Blocks(title="PvZ RL Training") as demo:
         start_btn = gr.Button("Start Training", variant="primary")
         stop_btn = gr.Button("Stop Training")
         clear_btn = gr.Button("Clear Logs")
+        refresh_btn = gr.Button("Refresh")
 
     status = gr.Markdown("Status: idle")
     logs = gr.Textbox(label="Live Logs", lines=20, interactive=False)
@@ -160,10 +162,21 @@ with gr.Blocks(title="PvZ RL Training") as demo:
     start_btn.click(start_training, outputs=status)
     stop_btn.click(stop_training, outputs=status)
     clear_btn.click(clear_logs, outputs=status)
+    refresh_btn.click(get_status, outputs=status)
+    refresh_btn.click(get_logs, outputs=logs)
+    refresh_btn.click(latest_metrics, outputs=metrics)
 
-    demo.load(get_status, outputs=status, every=2)
-    demo.load(get_logs, outputs=logs, every=1)
-    demo.load(latest_metrics, outputs=metrics, every=5)
+    if HAS_TIMER:
+        status_timer = gr.Timer(2.0)
+        logs_timer = gr.Timer(1.0)
+        metrics_timer = gr.Timer(5.0)
+        status_timer.tick(get_status, outputs=status)
+        logs_timer.tick(get_logs, outputs=logs)
+        metrics_timer.tick(latest_metrics, outputs=metrics)
+    else:
+        demo.load(get_status, outputs=status)
+        demo.load(get_logs, outputs=logs)
+        demo.load(latest_metrics, outputs=metrics)
 
 
 demo.queue(default_concurrency_limit=1).launch()
