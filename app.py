@@ -8,10 +8,14 @@ import threading
 from typing import Any
 
 import gradio as gr
+import yaml
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(ROOT, "runs", "mcts_ddqn_hf")
 LOG_FILE = os.path.join(LOG_DIR, "console_output_live.txt")
+CHECKPOINT_DIR = os.path.join(ROOT, "checkpoints", "mcts_ddqn_hf")
+VIDEO_PATH = os.path.join(LOG_DIR, "latest.mp4")
+CONFIG_PATH = os.path.join(ROOT, "configs", "train_mcts_hf.yaml")
 TRAIN_CMD = [
     sys.executable,
     "scripts/train_mcts.py",
@@ -146,6 +150,101 @@ def latest_metrics() -> dict[str, Any]:
     }
 
 
+def _load_config() -> dict[str, Any]:
+    if not os.path.exists(CONFIG_PATH):
+        return {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except OSError:
+        return {}
+
+
+def _find_latest_checkpoint() -> str | None:
+    if not os.path.isdir(CHECKPOINT_DIR):
+        return None
+    final_path = os.path.join(CHECKPOINT_DIR, "ddqn_online_final.pt")
+    if os.path.exists(final_path):
+        return final_path
+    candidates = []
+    for name in os.listdir(CHECKPOINT_DIR):
+        if name.startswith("ddqn_online_ep") and name.endswith(".pt"):
+            full = os.path.join(CHECKPOINT_DIR, name)
+            candidates.append(full)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return candidates[0]
+
+
+def record_video() -> tuple[str, str | None]:
+    try:
+        import cv2
+    except Exception:
+        return "Status: opencv-python not installed.", None
+
+    try:
+        import torch
+    except Exception:
+        return "Status: torch not available.", None
+
+    from pvz_rl.sim.env import PvZSimEnv
+    from pvz_rl.agents.wrappers import FlattenDictObs
+    from pvz_rl.mcts.networks import DuelingDDQN
+
+    _ensure_dirs()
+    cfg = _load_config()
+    difficulty = int(cfg.get("difficulty", 1))
+    max_steps = int(cfg.get("max_steps_per_episode", 3000))
+    fps = 30
+
+    ckpt = _find_latest_checkpoint()
+    if not ckpt:
+        return "Status: no DDQN checkpoint found.", None
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    env = PvZSimEnv(difficulty=difficulty, render_mode="rgb_array", reward_shaping=False)
+    env = FlattenDictObs(env)
+
+    obs, _ = env.reset()
+    obs_dim = int(obs.shape[0])
+    action_dim = env.action_space.n
+
+    model = DuelingDDQN(obs_dim=obs_dim, action_dim=action_dim)
+    state = torch.load(ckpt, map_location=device)
+    model.load_state_dict(state)
+    model.to(device)
+    model.eval()
+
+    writer = None
+    obs, _ = env.reset(seed=42)
+    done = False
+    step = 0
+    while not done and step < max_steps:
+        mask = env.unwrapped.get_action_mask()
+        action = model.predict_action(obs, mask, epsilon=0.0)
+        obs, _, terminated, truncated, _ = env.step(action)
+        done = terminated or truncated
+
+        frame = env.render()
+        if frame is not None:
+            if writer is None:
+                h, w = frame.shape[:2]
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer = cv2.VideoWriter(VIDEO_PATH, fourcc, fps, (w, h))
+            writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+
+        step += 1
+
+    if writer:
+        writer.release()
+    env.close()
+
+    if os.path.exists(VIDEO_PATH):
+        return f"Status: video saved ({os.path.basename(ckpt)})", VIDEO_PATH
+    return "Status: video not created.", None
+
+
 with gr.Blocks(title="PvZ RL Training") as demo:
     gr.Markdown("# PvZ RL Training (MCTS + DDQN)")
 
@@ -154,10 +253,13 @@ with gr.Blocks(title="PvZ RL Training") as demo:
         stop_btn = gr.Button("Stop Training")
         clear_btn = gr.Button("Clear Logs")
         refresh_btn = gr.Button("Refresh")
+        record_btn = gr.Button("Record Video")
 
     status = gr.Markdown("Status: idle")
     logs = gr.Textbox(label="Live Logs", lines=20, interactive=False)
     metrics = gr.JSON(label="Latest Metrics")
+    video_status = gr.Markdown("Status: no video")
+    video = gr.Video(label="Latest Video", interactive=False)
 
     start_btn.click(start_training, outputs=status)
     stop_btn.click(stop_training, outputs=status)
@@ -165,6 +267,7 @@ with gr.Blocks(title="PvZ RL Training") as demo:
     refresh_btn.click(get_status, outputs=status)
     refresh_btn.click(get_logs, outputs=logs)
     refresh_btn.click(latest_metrics, outputs=metrics)
+    record_btn.click(record_video, outputs=[video_status, video])
 
     if HAS_TIMER:
         status_timer = gr.Timer(2.0)
@@ -179,4 +282,4 @@ with gr.Blocks(title="PvZ RL Training") as demo:
         demo.load(latest_metrics, outputs=metrics)
 
 
-demo.queue(default_concurrency_limit=1).launch()
+demo.queue(default_concurrency_limit=1).launch(ssr_mode=False)
