@@ -60,7 +60,9 @@ def main() -> int:
     max_steps = 3000
     while not done and step < max_steps:
         mask = env.unwrapped.get_action_mask()
-        action = model.predict_action(obs, mask, epsilon=0.0)
+        # Convert obs to tensor and move to same device as model
+        obs_tensor = torch.from_numpy(obs).float().to(device)
+        action = model.predict_action(obs_tensor, mask, epsilon=0.0)
         obs, _, terminated, truncated, _ = env.step(action)
         done = terminated or truncated
 
