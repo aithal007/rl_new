@@ -5,3 +5,4 @@ stable-baselines3>=2.2
 torch>=2.0
 tensorboard>=2.14
 pyyaml>=6.0
+opencv-python>=4.8
