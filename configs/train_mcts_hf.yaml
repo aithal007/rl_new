@@ -2,11 +2,11 @@
 # Usage: python scripts/train_mcts.py --config configs/train_mcts_hf.yaml
 
 # Environment
-difficulty: 1
+difficulty: 3
 reward_scheme: wave_bonus
 
 # MCTS Parameters
-num_simulations: 15
+num_simulations: 100
 c_puct: 50.0
 temperature: 1.0
 temperature_decay: 0.995
