@@ -180,69 +180,76 @@ def _find_latest_checkpoint() -> str | None:
 def record_video() -> tuple[str, str | None]:
     try:
         import cv2
-    except Exception:
-        return "Status: opencv-python not installed.", None
+    except Exception as e:
+        return f"Status: opencv-python failed to import: {str(e)}", None
 
     try:
         import torch
-    except Exception:
-        return "Status: torch not available.", None
+    except Exception as e:
+        return f"Status: torch failed to import: {str(e)}", None
 
-    from pvz_rl.sim.env import PvZSimEnv
-    from pvz_rl.agents.wrappers import FlattenDictObs
-    from pvz_rl.mcts.networks import DuelingDDQN
+    try:
+        from pvz_rl.sim.env import PvZSimEnv
+        from pvz_rl.agents.wrappers import FlattenDictObs
+        from pvz_rl.mcts.networks import DuelingDDQN
+    except Exception as e:
+        return f"Status: pvz_rl import failed: {str(e)}", None
 
-    _ensure_dirs()
-    cfg = _load_config()
-    difficulty = int(cfg.get("difficulty", 1))
-    max_steps = int(cfg.get("max_steps_per_episode", 3000))
-    fps = 30
+    try:
+        _ensure_dirs()
+        cfg = _load_config()
+        difficulty = int(cfg.get("difficulty", 1))
+        max_steps = int(cfg.get("max_steps_per_episode", 3000))
+        fps = 30
 
-    ckpt = _find_latest_checkpoint()
-    if not ckpt:
-        return "Status: no DDQN checkpoint found.", None
+        ckpt = _find_latest_checkpoint()
+        if not ckpt:
+            return "Status: no DDQN checkpoint found.", None
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    env = PvZSimEnv(difficulty=difficulty, render_mode="rgb_array", reward_shaping=False)
-    env = FlattenDictObs(env)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        env = PvZSimEnv(difficulty=difficulty, render_mode="rgb_array", reward_shaping=False)
+        env = FlattenDictObs(env)
 
-    obs, _ = env.reset()
-    obs_dim = int(obs.shape[0])
-    action_dim = env.action_space.n
+        obs, _ = env.reset()
+        obs_dim = int(obs.shape[0])
+        action_dim = env.action_space.n
 
-    model = DuelingDDQN(obs_dim=obs_dim, action_dim=action_dim)
-    state = torch.load(ckpt, map_location=device)
-    model.load_state_dict(state)
-    model.to(device)
-    model.eval()
+        model = DuelingDDQN(obs_dim=obs_dim, action_dim=action_dim)
+        state = torch.load(ckpt, map_location=device)
+        model.load_state_dict(state)
+        model.to(device)
+        model.eval()
 
-    writer = None
-    obs, _ = env.reset(seed=42)
-    done = False
-    step = 0
-    while not done and step < max_steps:
-        mask = env.unwrapped.get_action_mask()
-        action = model.predict_action(obs, mask, epsilon=0.0)
-        obs, _, terminated, truncated, _ = env.step(action)
-        done = terminated or truncated
+        writer = None
+        obs, _ = env.reset(seed=42)
+        done = False
+        step = 0
+        while not done and step < max_steps:
+            mask = env.unwrapped.get_action_mask()
+            action = model.predict_action(obs, mask, epsilon=0.0)
+            obs, _, terminated, truncated, _ = env.step(action)
+            done = terminated or truncated
 
-        frame = env.render()
-        if frame is not None:
-            if writer is None:
-                h, w = frame.shape[:2]
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                writer = cv2.VideoWriter(VIDEO_PATH, fourcc, fps, (w, h))
-            writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+            frame = env.render()
+            if frame is not None:
+                if writer is None:
+                    h, w = frame.shape[:2]
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    writer = cv2.VideoWriter(VIDEO_PATH, fourcc, fps, (w, h))
+                writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
 
-        step += 1
+            step += 1
 
-    if writer:
-        writer.release()
-    env.close()
+        if writer:
+            writer.release()
+        env.close()
 
-    if os.path.exists(VIDEO_PATH):
-        return f"Status: video saved ({os.path.basename(ckpt)})", VIDEO_PATH
-    return "Status: video not created.", None
+        if os.path.exists(VIDEO_PATH):
+            return f"Status: video saved ({os.path.basename(ckpt)})", VIDEO_PATH
+        return "Status: video not created.", None
+    except Exception as e:
+        import traceback
+        return f"Status: recording failed - {str(e)}\n{traceback.format_exc()}", None
 
 
 with gr.Blocks(title="PvZ RL Training") as demo:
