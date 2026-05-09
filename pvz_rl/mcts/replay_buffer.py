@@ -175,6 +175,9 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
         batch = [self.buffer[i] for i in indices]
 
+        # Check how many have MCTS data
+        mcts_indices = [i for i, t in enumerate(batch) if t.mcts_policy is not None]
+
         obs = np.array([t.obs for t in batch], dtype=np.float32)
         actions = np.array([t.action for t in batch], dtype=np.int64)
         rewards = np.array([t.reward for t in batch], dtype=np.float32)
@@ -197,11 +200,24 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         if has_next_masks:
             result["next_action_masks"] = np.array([t.next_action_mask for t in batch], dtype=bool)
 
-        has_policies = all(t.mcts_policy is not None for t in batch)
-        if has_policies:
-            result["mcts_policies"] = np.array(
-                [t.mcts_policy for t in batch], dtype=np.float32
-            )
+        # KEY FIX: include partial MCTS data — use uniform prior for non-MCTS transitions
+        # This means policy network trains on every batch
+        if len(mcts_indices) >= batch_size // 4:  # at least 25% have MCTS data
+            action_dim = len(batch[0].action_mask)
+            mcts_policies = np.zeros((batch_size, action_dim), dtype=np.float32)
+            mcts_mask     = np.zeros(batch_size, dtype=bool)
+
+            for i, t in enumerate(batch):
+                if t.mcts_policy is not None:
+                    mcts_policies[i] = t.mcts_policy
+                    mcts_mask[i]     = True
+                else:
+                    # Uniform over valid actions as fallback
+                    valid = t.action_mask.astype(np.float32)
+                    mcts_policies[i] = valid / (valid.sum() + 1e-8)
+
+            result["mcts_policies"] = mcts_policies
+            result["mcts_mask"]     = mcts_mask  # which ones are real MCTS data
 
         has_values = all(t.mcts_value is not None for t in batch)
         if has_values:

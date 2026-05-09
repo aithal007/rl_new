@@ -1,43 +1,45 @@
-# MCTS + DDQN training configuration
-# Usage: python scripts/train_mcts.py --config configs/train_mcts.yaml
+# MCTS + DDQN training configuration - fix_v6
+# Reward: repo version (win=20000, alpha=100, sun_reward=2, projectile_hit=5, alive_zombie_penalty=0.5)
+# Primary metric: avg_kills (survival game)
 
 # Environment
 difficulty: 1
-reward_scheme: wave_bonus     # sparse, kill_penalty, wave_bonus, time_penalty, potential
+reward_scheme: wave_bonus
 
 # MCTS Parameters
-num_simulations: 15           # tree search rollouts per decision (10-200)
-c_puct: 50.0                  # PUCT exploration constant
-temperature: 1.0              # initial action selection temperature
-temperature_decay: 0.995      # temperature decay per episode
+num_simulations: 15
+c_puct: 50.0
+temperature: 1.0
+temperature_decay: 0.990      # reaches 0.1 by ~ep230
 
 # DDQN Parameters
-lr: 0.0001                    # learning rate (Adam)
-gamma: 0.99                   # discount factor
-batch_size: 256
-buffer_size: 100000           # replay buffer capacity
-target_update_freq: 1000      # steps between target net sync
+lr: 0.0003
+gamma: 0.99
+batch_size: 128
+buffer_size: 100000
+target_update_freq: 500
 
 # Exploration
-epsilon_start: 0.9
+epsilon_start: 0.8
 epsilon_end: 0.05
-epsilon_decay_steps: 200000
+epsilon_decay_steps: 100000
 
 # Network Architecture
-hidden_dim: 256               # hidden layer width
-num_res_blocks: 4             # residual blocks in policy-value net
+hidden_dim: 256
+num_res_blocks: 3
+q_arch: factored
 
 # Training
 num_episodes: 5000
-max_steps_per_episode: 10000
-mcts_policy_weight: 1.0       # weight for policy distillation loss
+max_steps_per_episode: 2000
+mcts_policy_weight: 1.0
 
-# Evaluation
-eval_freq: 50                 # evaluate every N episodes
+# Evaluation — best checkpoint saved by avg_kills
+eval_freq: 25
 eval_episodes: 10
 
-# Checkpointing
-checkpoint_dir: checkpoints/mcts_ddqn
-log_dir: runs/mcts_ddqn
+# Fresh run directory
+checkpoint_dir: checkpoints/fix_v6
+log_dir: runs/fix_v6
 seed: 42
-device: cpu                   # cpu or cuda
+device: cpu

@@ -14,7 +14,13 @@ from pvz_rl.sim.env import PvZSimEnv
 def main():
     print("Initializing MCTS Planner for full lookahead test...")
     # Instantiate untutored network - pure tree search will drive decisions!
-    net = PvZDualNet(obs_dim=144, action_dim=316, hidden_dim=128)
+    env = PvZSimEnv(difficulty=1, render_mode="rgb_array", reward_shaping=False)
+    env.reset(seed=42)
+    engine = env.unwrapped.engine
+
+    obs_dim = int(SimulatorWrapper.get_observation(engine.state).shape[0])
+    action_dim = env.action_space.n
+    net = PvZDualNet(obs_dim=obs_dim, action_dim=action_dim, hidden_dim=128)
     net.eval()
     
     # 100 simulations per tick = deep strategic lookahead!
@@ -24,10 +30,6 @@ def main():
         c_puct=1.5,
         temperature=1.0  # safe temperature, we do argmax later anyway
     )
-
-    env = PvZSimEnv(difficulty=1, render_mode="rgb_array", reward_shaping=False)
-    env.reset(seed=42)
-    engine = env.unwrapped.engine
 
     out_path = 'C:\\Users\\Lenovo\\.gemini\\antigravity\\brain\\e55754d7-ea08-4cac-b71c-2394479ccecf\\mcts_pure_planner.mp4'
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")

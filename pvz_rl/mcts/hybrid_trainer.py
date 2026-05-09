@@ -41,7 +41,7 @@ from pvz_rl.sim.constants import NUM_PLANT_TYPES, ROWS, COLS
 from pvz_rl.agents.wrappers import FlattenDictObs
 from pvz_rl.rewards.reward_shaping import RewardShaperWrapper, RewardConfig, RewardScheme
 
-from .networks import PvZDualNet, DuelingDDQN
+from .networks import PvZDualNet, DuelingDDQN, FactoredDDQN
 from .mcts import MCTS
 from .simulator_wrapper import SimulatorWrapper
 from .replay_buffer import ReplayBuffer, PrioritizedReplayBuffer, Transition
@@ -56,6 +56,7 @@ class HybridMCTSDDQNTrainer:
         reward_kwargs: Extra reward config overrides.
         hidden_dim: Hidden dim for networks.
         num_res_blocks: Residual blocks for policy-value net.
+        q_arch: Q-network architecture ("factored" or "dueling").
         num_simulations: MCTS simulations per move.
         c_puct: MCTS exploration constant.
         temperature: MCTS temperature for action selection.
@@ -84,6 +85,7 @@ class HybridMCTSDDQNTrainer:
         reward_kwargs: Optional[dict] = None,
         hidden_dim: int = 256,
         num_res_blocks: int = 4,
+        q_arch: str = "factored",
         num_simulations: int = 15,
         c_puct: float = 50.0,
         temperature: float = 1.0,
@@ -108,6 +110,7 @@ class HybridMCTSDDQNTrainer:
         self.reward_scheme = reward_scheme
         self.reward_kwargs = reward_kwargs or {}
         self.hidden_dim = hidden_dim
+        self.q_arch = q_arch.lower()
         self.num_simulations = num_simulations
         self.c_puct = c_puct
         self.temperature = temperature
@@ -127,9 +130,12 @@ class HybridMCTSDDQNTrainer:
         self.seed = seed
         self.device = device
 
+        # Persistent environment
+        self.env, self.base_env = self._make_env()
+
         # Dimensions
-        self.obs_dim = 144  # flattened PvZSim observation
-        self.action_dim = 1 + NUM_PLANT_TYPES * ROWS * COLS  # 316
+        self.obs_dim = int(self.env.observation_space.shape[0])
+        self.action_dim = int(self.env.action_space.n)
 
         # Networks
         self.policy_value_net = PvZDualNet(
@@ -139,17 +145,31 @@ class HybridMCTSDDQNTrainer:
             num_res_blocks=num_res_blocks,
         )
 
-        self.online_q_net = DuelingDDQN(
-            obs_dim=self.obs_dim,
-            action_dim=self.action_dim,
-            hidden_dim=hidden_dim,
-        )
+        if self.q_arch == "factored":
+            self.online_q_net = FactoredDDQN(
+                obs_dim=self.obs_dim,
+                n_plants=NUM_PLANT_TYPES,
+                n_cells=ROWS * COLS,
+                hidden_dim=hidden_dim,
+            )
+            self.target_q_net = FactoredDDQN(
+                obs_dim=self.obs_dim,
+                n_plants=NUM_PLANT_TYPES,
+                n_cells=ROWS * COLS,
+                hidden_dim=hidden_dim,
+            )
+        else:
+            self.online_q_net = DuelingDDQN(
+                obs_dim=self.obs_dim,
+                action_dim=self.action_dim,
+                hidden_dim=hidden_dim,
+            )
+            self.target_q_net = DuelingDDQN(
+                obs_dim=self.obs_dim,
+                action_dim=self.action_dim,
+                hidden_dim=hidden_dim,
+            )
 
-        self.target_q_net = DuelingDDQN(
-            obs_dim=self.obs_dim,
-            action_dim=self.action_dim,
-            hidden_dim=hidden_dim,
-        )
         self.target_q_net.load_state_dict(self.online_q_net.state_dict())
 
         # Optimizers
@@ -165,9 +185,6 @@ class HybridMCTSDDQNTrainer:
             c_puct=c_puct,
             temperature=temperature,
         )
-
-        # Persistent environment
-        self.env, self.base_env = self._make_env()
 
         # Logging
         self.total_steps = 0
@@ -203,13 +220,8 @@ class HybridMCTSDDQNTrainer:
         progress = min(1.0, self.total_steps / max(self.epsilon_decay_steps, 1))
         return self.epsilon_start + (self.epsilon_end - self.epsilon_start) * progress
 
-    def train(self, num_episodes: int = 5000, max_steps_per_episode: int = 10000):
-        """Main training loop.
-
-        Args:
-            num_episodes: Total episodes of self-play training.
-            max_steps_per_episode: Maximum steps per episode.
-        """
+    def train(self, num_episodes: int = 5000, max_steps_per_episode: int = 3000):
+        """Main training loop."""
         print("=" * 70)
         print("  HYBRID MCTS + DDQN TRAINING")
         print("=" * 70)
@@ -217,135 +229,146 @@ class HybridMCTSDDQNTrainer:
         print(f"  MCTS sims:      {self.num_simulations}")
         print(f"  Reward scheme:  {self.reward_scheme}")
         print(f"  Difficulty:     {self.difficulty}")
+        print(f"  Q-arch:         {self.q_arch}")
+        print(f"  obs_dim:        {self.obs_dim}")
+        print(f"  action_dim:     {self.action_dim}")
         print(f"  Device:         {self.device}")
         print("=" * 70)
         print()
 
-        best_win_rate = 0.0
+        best_avg_kills = 0.0
 
         for episode in range(num_episodes):
             ep_start = time.time()
 
-            # --- Self-play episode with MCTS ---
             episode_data = self._self_play_episode(max_steps_per_episode)
 
-            # --- Train on replay buffer ---
             train_metrics = {}
             if self.replay_buffer.is_ready:
-                n_updates = max(1, episode_data["length"] // 75)
+                # More updates per episode proportional to episode length
+                n_updates = max(2, episode_data["length"] // 50)
                 for _ in range(n_updates):
                     train_metrics = self._train_step()
 
-            # --- Target network update ---
             if self.total_steps % self.target_update_freq == 0:
                 self.target_q_net.load_state_dict(self.online_q_net.state_dict())
 
-            # --- Decay temperature ---
             self.mcts.temperature = max(0.1, self.mcts.temperature * self.temperature_decay)
 
-            # --- Logging ---
             ep_time = time.time() - ep_start
             self.total_episodes += 1
 
+            # Compute MCTS buffer coverage for diagnostics
+            mcts_ratio = sum(
+                1 for t in self.replay_buffer.buffer
+                if t.mcts_policy is not None
+            ) / max(len(self.replay_buffer.buffer), 1)
+
             log_entry = {
-                "episode": self.total_episodes,
-                "total_steps": self.total_steps,
-                "reward": episode_data["total_reward"],
-                "length": episode_data["length"],
-                "victory": episode_data["victory"],
+                "episode":        self.total_episodes,
+                "total_steps":    self.total_steps,
+                "reward":         episode_data["total_reward"],
+                "length":         episode_data["length"],
+                "victory":        episode_data["victory"],
                 "zombies_killed": episode_data["zombies_killed"],
-                "epsilon": self._get_epsilon(),
-                "temperature": self.mcts.temperature,
-                "time": ep_time,
+                "epsilon":        self._get_epsilon(),
+                "temperature":    self.mcts.temperature,
+                "mcts_ratio":     round(mcts_ratio, 3),
+                "time":           ep_time,
                 **train_metrics,
             }
             self.training_log.append(log_entry)
 
-            # Print progress
-            if (episode + 1) % 1 == 0:
-                recent = self.training_log[-10:]
-                avg_reward = np.mean([e["reward"] for e in recent])
-                avg_length = np.mean([e["length"] for e in recent])
-                win_rate = np.mean([e["victory"] for e in recent])
-                avg_kills = np.mean([e["zombies_killed"] for e in recent])
+            recent    = self.training_log[-10:]
+            avg_r     = np.mean([e["reward"] for e in recent])
+            win_rate  = np.mean([e["victory"] for e in recent])
+            avg_kills = np.mean([e["zombies_killed"] for e in recent])
+            avg_mcts  = np.mean([e.get("mcts_ratio", 0) for e in recent])
 
-                print(
-                    f"Ep {self.total_episodes:>5d} | "
-                    f"Steps {self.total_steps:>8d} | "
-                    f"R {avg_reward:>8.1f} | "
-                    f"Len {avg_length:>6.0f} | "
-                    f"WR {win_rate:>5.1%} | "
-                    f"Kills {avg_kills:>5.1f} | "
-                    f"eps {self._get_epsilon():.3f} | "
-                    f"tau {self.mcts.temperature:.3f} | "
-                    f"{ep_time:.1f}s"
-                )
+            print(
+                f"Ep {self.total_episodes:>5d} | "
+                f"Steps {self.total_steps:>8d} | "
+                f"R {avg_r:>8.1f} | "
+                f"WR {win_rate:>5.1%} | "
+                f"K {avg_kills:>5.1f} | "
+                f"eps {self._get_epsilon():.3f} | "
+                f"MCTS {avg_mcts:.2f} | "
+                f"ploss {train_metrics.get('policy_loss', 0):.3f} | "
+                f"{ep_time:.0f}s"
+            )
 
-            # --- Evaluation ---
             if (episode + 1) % self.eval_freq == 0:
                 eval_result = self._evaluate()
                 self.eval_log.append(eval_result)
-
-                print(f"\n  [EVAL] Win rate: {eval_result['win_rate']:.1%} | "
-                      f"Avg reward: {eval_result['avg_reward']:.1f} | "
-                      f"Avg kills: {eval_result['avg_kills']:.1f}\n")
-
-                if eval_result["win_rate"] > best_win_rate:
-                    best_win_rate = eval_result["win_rate"]
+                print(f"\n  [EVAL] Avg Kills: {eval_result['avg_kills']:.1f} | "
+                      f"Avg Reward: {eval_result['avg_reward']:.1f} | "
+                      f"Avg Length: {eval_result['avg_length']:.0f}\n")
+                if eval_result["avg_kills"] > best_avg_kills:
+                    best_avg_kills = eval_result["avg_kills"]
                     self._save_checkpoint("best")
 
-            # --- Periodic checkpoint ---
-            if self.total_episodes % 5 == 0:
+            if self.total_episodes % 10 == 0:
                 self._save_checkpoint(f"ep{self.total_episodes}")
                 self._save_logs()
 
-        # Save final
         self._save_checkpoint("final")
         self._save_logs()
-        print(f"\nTraining complete! Best win rate: {best_win_rate:.1%}")
+        print(f"\nTraining complete! Best avg kills: {best_avg_kills:.1f}")
 
     def _self_play_episode(self, max_steps: int) -> dict:
-        """Run one self-play episode using MCTS.
+        """Run one self-play episode.
 
-        Returns:
-            Dict with episode statistics.
+        FIXED MCTS+DDQN cooperation:
+        - MCTS runs every other step (not every 3rd) for more policy data
+        - Epsilon controls MCTS-vs-Q-net (not MCTS-vs-random)
+        - All MCTS steps store mcts_policy for policy distillation
         """
         obs, info = self.env.reset(seed=self.seed + self.total_episodes)
-
         total_reward = 0.0
-        transitions = []
-        done = False
-        step = 0
+        transitions  = []
+        done         = False
+        step         = 0
 
         while not done and step < max_steps:
             action_mask = self.base_env.get_action_mask()
+            epsilon     = self._get_epsilon()
 
-            # Use MCTS every 3rd step to balance quality vs speed
-            epsilon = self._get_epsilon()
-            use_mcts = (self.total_steps > 5000) and (step % 5 == 0)
+            # Run MCTS every other step after short warmup
+            use_mcts = (
+                self.total_steps > 1000
+                and self.num_simulations > 0
+                and (step % 2 == 0)
+            )
 
-            if use_mcts and self.num_simulations > 0:
-                # MCTS search
+            if use_mcts:
                 mcts_policy, mcts_value = self.mcts.search(self.base_env.engine)
 
-                # Sample action from MCTS policy
-                if self.mcts.temperature < 0.1:
-                    action = int(np.argmax(mcts_policy))
+                # Epsilon controls MCTS vs Q-net (not MCTS vs random)
+                # High epsilon (early) → use Q-net but store MCTS as label
+                # Low epsilon (later)  → act from MCTS policy
+                if epsilon > 0.5:
+                    action = self.online_q_net.predict_action(obs, action_mask, epsilon)
                 else:
-                    action = int(np.random.choice(len(mcts_policy), p=mcts_policy))
+                    if self.mcts.temperature < 0.1:
+                        action = int(np.argmax(mcts_policy))
+                    else:
+                        valid_mcts = mcts_policy * action_mask
+                        total = valid_mcts.sum()
+                        if total > 0:
+                            valid_mcts /= total
+                            action = int(np.random.choice(len(valid_mcts), p=valid_mcts))
+                        else:
+                            action = self.online_q_net.predict_action(obs, action_mask, 0.1)
             else:
-                # Epsilon-greedy using Q-network
-                action = self.online_q_net.predict_action(obs, action_mask, epsilon)
+                action      = self.online_q_net.predict_action(obs, action_mask, epsilon)
                 mcts_policy = None
-                mcts_value = None
+                mcts_value  = None
 
-            # Execute action
             next_obs, reward, terminated, truncated, info = self.env.step(action)
-            done = terminated or truncated
+            done          = terminated or truncated
             total_reward += reward
 
-            # Store transition
-            transition = Transition(
+            transitions.append(Transition(
                 obs=obs.copy(),
                 action=action,
                 reward=reward,
@@ -355,134 +378,124 @@ class HybridMCTSDDQNTrainer:
                 mcts_policy=mcts_policy,
                 mcts_value=mcts_value,
                 next_action_mask=self.base_env.get_action_mask().copy(),
-            )
-            transitions.append(transition)
-
+            ))
             obs = next_obs
             step += 1
             self.total_steps += 1
 
-        # Push to replay buffer
         self.replay_buffer.push_many(transitions)
-
         return {
-            "total_reward": total_reward,
-            "length": step,
-            "victory": info.get("victory", False),
+            "total_reward":   total_reward,
+            "length":         step,
+            "victory":        info.get("victory", False),
             "zombies_killed": info.get("zombies_killed", 0),
         }
 
     def _train_step(self) -> dict:
-        """Perform one training step on a batch from the replay buffer.
-
-        Updates both the Q-network (DDQN) and the policy-value network.
-
-        Returns:
-            Dict with loss metrics.
-        """
+        """Perform one training step on a batch from the replay buffer."""
         self.policy_value_net.train()
         self.online_q_net.train()
 
         batch = self.replay_buffer.sample_numpy(self.batch_size)
 
-        obs_t = torch.FloatTensor(batch["obs"])
-        actions_t = torch.LongTensor(batch["actions"])
-        rewards_t = torch.FloatTensor(batch["rewards"])
-        next_obs_t = torch.FloatTensor(batch["next_obs"])
-        dones_t = torch.FloatTensor(batch["dones"])
-        masks_t = torch.BoolTensor(batch["action_masks"])
+        obs_t      = torch.FloatTensor(batch["obs"]).to(self.device)
+        actions_t  = torch.LongTensor(batch["actions"]).to(self.device)
+        rewards_t  = torch.FloatTensor(batch["rewards"]).to(self.device)
+        next_obs_t = torch.FloatTensor(batch["next_obs"]).to(self.device)
+        dones_t    = torch.FloatTensor(batch["dones"]).to(self.device)
+        masks_t    = torch.BoolTensor(batch["action_masks"]).to(self.device)
 
         next_masks_t = None
         if "next_action_masks" in batch:
-            next_masks_t = torch.BoolTensor(batch["next_action_masks"])
+            next_masks_t = torch.BoolTensor(batch["next_action_masks"]).to(self.device)
 
-        weights = torch.ones(self.batch_size)
+        weights = torch.ones(len(obs_t), device=self.device)
         if "weights" in batch:
-            weights = torch.FloatTensor(batch["weights"])
+            weights = torch.FloatTensor(batch["weights"]).to(self.device)
 
-        # ===== DDQN Loss =====
-        # Current Q-values for taken actions
+        # ── DDQN Loss ────────────────────────────────────────────────
         current_q = self.online_q_net(obs_t, masks_t)
         current_q_values = current_q.gather(1, actions_t.unsqueeze(1)).squeeze(1)
 
-        # Double DQN: use online net to select actions, target net to evaluate
         with torch.no_grad():
-            next_q_online = self.online_q_net(next_obs_t, next_masks_t)
-            next_actions = next_q_online.argmax(dim=1)
-            next_q_target = self.target_q_net(next_obs_t, next_masks_t)
-            next_q_values = next_q_target.gather(1, next_actions.unsqueeze(1)).squeeze(1)
+            next_q_online  = self.online_q_net(next_obs_t, next_masks_t)
+            next_actions   = next_q_online.argmax(dim=1)
+            next_q_target  = self.target_q_net(next_obs_t, next_masks_t)
+            next_q_values  = next_q_target.gather(1, next_actions.unsqueeze(1)).squeeze(1)
+            target_q       = rewards_t + self.gamma * next_q_values * (1.0 - dones_t)
 
-            # Bellman target
-            target_q = rewards_t + self.gamma * next_q_values * (1.0 - dones_t)
-
-        # Weighted Huber loss
-        td_errors = target_q - current_q_values
-        q_loss = (weights * F.smooth_l1_loss(current_q_values, target_q, reduction="none")).mean()
+        td_errors = (target_q - current_q_values).detach()
+        q_loss    = (weights * F.smooth_l1_loss(
+            current_q_values, target_q, reduction="none"
+        )).mean()
 
         self.q_optimizer.zero_grad()
         q_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.online_q_net.parameters(), max_norm=10.0)
+        torch.nn.utils.clip_grad_norm_(self.online_q_net.parameters(), 10.0)
         self.q_optimizer.step()
 
-        # Update priorities
         if "indices" in batch:
             self.replay_buffer.update_priorities(
-                batch["indices"], td_errors.detach().numpy()
+                batch["indices"], td_errors.cpu().numpy()
             )
 
-        # ===== Policy-Value Network Loss =====
-        pv_loss_total = torch.tensor(0.0)
+        # ── Policy-Value Loss (MCTS coupling) ────────────────────────
         policy_loss_val = 0.0
-        value_loss_val = 0.0
+        value_loss_val  = 0.0
 
-        if "mcts_policies" in batch:
-            mcts_policies_t = torch.FloatTensor(batch["mcts_policies"])
-            logits, values = self.policy_value_net(obs_t, masks_t)
+        if "mcts_policies" in batch and "mcts_mask" in batch:
+            mcts_policies_t = torch.FloatTensor(batch["mcts_policies"]).to(self.device)
+            mcts_mask_t     = torch.BoolTensor(batch["mcts_mask"]).to(self.device)
 
-            # Policy loss: cross-entropy with MCTS policy
-            log_probs = F.log_softmax(logits, dim=1)
-            policy_loss = -(mcts_policies_t * log_probs).sum(dim=1).mean()
+            # Require at least 4 real MCTS samples to train policy net
+            if mcts_mask_t.sum() >= 4:
+                logits, values = self.policy_value_net(obs_t, masks_t)
+                log_probs      = F.log_softmax(logits, dim=1)
 
-            # Value loss: Huber (Smooth L1) with DDQN target (uses DDQN's better value estimates)
-            with torch.no_grad():
-                value_targets = target_q.unsqueeze(1)
-                # Normalize using large divisor
-                value_targets = torch.clamp(value_targets / 5000.0, -1.0, 1.0)
+                # Policy loss: only on confirmed MCTS transitions
+                real_policies = mcts_policies_t[mcts_mask_t]
+                real_logprobs = log_probs[mcts_mask_t]
+                policy_loss   = -(real_policies * real_logprobs).sum(dim=1).mean()
 
-            value_loss = F.smooth_l1_loss(values, value_targets)
+                # Dynamic normalization: win=20000, typical ep ~5000-30000
+                # Scale dynamically so value head learns meaningful gradients
+                with torch.no_grad():
+                    reward_scale  = max(abs(rewards_t).max().item(), 500.0) * 3.0
+                    value_targets = torch.clamp(
+                        target_q.unsqueeze(1) / reward_scale, -1.0, 1.0
+                    )
+                value_loss = F.smooth_l1_loss(values, value_targets)
 
-            pv_loss_total = (
-                self.mcts_policy_weight * policy_loss + value_loss
-            )
+                pv_loss = self.mcts_policy_weight * policy_loss + value_loss
+                self.pv_optimizer.zero_grad()
+                pv_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.policy_value_net.parameters(), 10.0)
+                self.pv_optimizer.step()
 
-            self.pv_optimizer.zero_grad()
-            pv_loss_total.backward()
-            torch.nn.utils.clip_grad_norm_(self.policy_value_net.parameters(), max_norm=10.0)
-            self.pv_optimizer.step()
-
-            policy_loss_val = policy_loss.item()
-            value_loss_val = value_loss.item()
+                policy_loss_val = policy_loss.item()
+                value_loss_val  = value_loss.item()
 
         return {
-            "q_loss": q_loss.item(),
+            "q_loss":      q_loss.item(),
             "policy_loss": policy_loss_val,
-            "value_loss": value_loss_val,
+            "value_loss":  value_loss_val,
         }
 
     def _evaluate(self) -> dict:
-        """Evaluate the agent without MCTS (pure network).
+        """Evaluate agent performance. Primary metrics: avg_kills and avg_reward.
 
-        Returns:
-            Dict with evaluation metrics.
+        For a survival/score-based game, kills and cumulative reward
+        are far more informative than binary win/loss.
         """
         rewards = []
-        victories = 0
         total_kills = 0
+        total_length = 0
 
         for ep in range(self.eval_episodes):
             obs, info = self.env.reset(seed=self.seed + 100000 + ep)
             total_reward = 0.0
             done = False
+            ep_length = 0
 
             while not done:
                 mask = self.base_env.get_action_mask()
@@ -490,19 +503,19 @@ class HybridMCTSDDQNTrainer:
                 obs, reward, terminated, truncated, info = self.env.step(action)
                 done = terminated or truncated
                 total_reward += reward
+                ep_length += 1
 
             rewards.append(total_reward)
-            if info.get("victory", False):
-                victories += 1
             total_kills += info.get("zombies_killed", 0)
+            total_length += ep_length
 
         return {
-            "episode": self.total_episodes,
-            "total_steps": self.total_steps,
-            "win_rate": victories / self.eval_episodes,
-            "avg_reward": float(np.mean(rewards)),
-            "std_reward": float(np.std(rewards)),
-            "avg_kills": total_kills / self.eval_episodes,
+            "episode":      self.total_episodes,
+            "total_steps":  self.total_steps,
+            "avg_reward":   float(np.mean(rewards)),
+            "std_reward":   float(np.std(rewards)),
+            "avg_kills":    total_kills / self.eval_episodes,
+            "avg_length":   total_length / self.eval_episodes,
         }
 
     def _save_checkpoint(self, name: str):

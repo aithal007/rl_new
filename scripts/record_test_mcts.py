@@ -7,15 +7,16 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from pvz_rl.mcts.networks import DuelingDDQN
+from pvz_rl.mcts.networks import DuelingDDQN, FactoredDDQN
 from pvz_rl.sim.env import PvZSimEnv
+from pvz_rl.sim.constants import NUM_PLANT_TYPES, ROWS, COLS
 from pvz_rl.rewards.reward_shaping import RewardShaperWrapper, RewardConfig, RewardScheme
 from pvz_rl.agents.wrappers import FlattenDictObs
 
 def main():
     print("Loading environment...")
     base_env = PvZSimEnv(
-        difficulty=6,
+        difficulty=1,
         render_mode="rgb_array",
         reward_shaping=False,
     )
@@ -23,18 +24,33 @@ def main():
     env = RewardShaperWrapper(base_env, config)
     flat_env = FlattenDictObs(env)
 
+    obs, info = flat_env.reset(seed=42)
+    obs_dim = int(obs.shape[0])
+    action_dim = flat_env.action_space.n
+
     print("Loading agent (Online DDQN)...")
-    net = DuelingDDQN(obs_dim=144, action_dim=316, hidden_dim=256)
+    hidden_dim = 256
+    net = FactoredDDQN(
+        obs_dim=obs_dim,
+        n_plants=NUM_PLANT_TYPES,
+        n_cells=ROWS * COLS,
+        hidden_dim=hidden_dim,
+    )
     
-    ckpt_path = Path("checkpoints/mcts_ddqn/ddqn_online_ep17.pt")
+    ckpt_path = Path("checkpoints/last_run/ddqn_online_ep15.pt")
     if not ckpt_path.exists():
         print(f"Error: Could not find {ckpt_path}")
         return
 
-    net.load_state_dict(torch.load(ckpt_path, map_location="cpu"))
+    state = torch.load(ckpt_path, map_location="cpu")
+    try:
+        net.load_state_dict(state)
+    except Exception:
+        net = DuelingDDQN(obs_dim=obs_dim, action_dim=action_dim, hidden_dim=hidden_dim)
+        net.load_state_dict(state)
     net.eval()
 
-    output_path = "C:\\Users\\Lenovo\\.gemini\\antigravity\\brain\\963577ad-cced-4b78-a917-48683d226c25\\artifacts\\mcts_ddqn_ep17_diff6.mp4"
+    output_path = r"C:\Users\Lenovo\Desktop\rl_project\mcts_ep15_video.mp4"
     print(f"Recording video to {output_path}...")
     
     writer = None

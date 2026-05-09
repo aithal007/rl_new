@@ -9,6 +9,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import glob
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +25,17 @@ def _load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def _find_latest_checkpoint_name(checkpoint_dir: str) -> str | None:
+    pattern = os.path.join(checkpoint_dir, "ddqn_online_ep*.pt")
+    candidates = glob.glob(pattern)
+    if not candidates:
+        return None
+    latest = max(candidates, key=os.path.getmtime)
+    name = os.path.basename(latest)
+    name = name.replace("ddqn_online_", "").replace(".pt", "")
+    return name
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train MCTS+DDQN agent for PvZ")
     parser.add_argument("--config", type=str, default=None, help="YAML config file")
@@ -31,6 +44,10 @@ def main():
     parser.add_argument("--sims", type=int, default=None, help="MCTS simulations per step")
     parser.add_argument("--reward", type=str, default=None,
                         choices=["sparse", "kill_penalty", "wave_bonus", "time_penalty", "potential"])
+    parser.add_argument("--q-arch", type=str, default=None, choices=["factored", "dueling"])
+    parser.add_argument("--resume", action="store_true", help="Resume from checkpoint")
+    parser.add_argument("--resume-dir", type=str, default=None, help="Checkpoint dir to resume from")
+    parser.add_argument("--resume-checkpoint", type=str, default=None, help="Checkpoint name (e.g., ep35) or 'latest'")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=None)
@@ -57,12 +74,16 @@ def main():
         "mcts_policy_weight": 1.0,
         "hidden_dim": 256,
         "num_res_blocks": 4,
+        "q_arch": "factored",
         "eval_freq": 10,
         "eval_episodes": 10,
         "checkpoint_dir": "checkpoints/mcts_ddqn",
         "log_dir": "runs/mcts_ddqn",
         "seed": 42,
         "device": "cpu",
+        "resume": False,
+        "resume_dir": None,
+        "resume_checkpoint": "latest",
     }
 
     # Load from YAML if provided
@@ -85,12 +106,21 @@ def main():
         cfg["seed"] = args.seed
     if args.hidden_dim is not None:
         cfg["hidden_dim"] = args.hidden_dim
+    if args.q_arch is not None:
+        cfg["q_arch"] = args.q_arch
+    if args.resume:
+        cfg["resume"] = True
+    if args.resume_dir is not None:
+        cfg["resume_dir"] = args.resume_dir
+    if args.resume_checkpoint is not None:
+        cfg["resume_checkpoint"] = args.resume_checkpoint
 
     from pvz_rl.mcts.hybrid_trainer import HybridMCTSDDQNTrainer
 
     trainer = HybridMCTSDDQNTrainer(
         difficulty=cfg["difficulty"],
         reward_scheme=cfg["reward_scheme"],
+        q_arch=cfg.get("q_arch", "factored"),
         hidden_dim=cfg["hidden_dim"],
         num_res_blocks=cfg.get("num_res_blocks", 4),
         num_simulations=cfg["num_simulations"],
@@ -113,6 +143,20 @@ def main():
         seed=cfg["seed"],
         device=cfg["device"],
     )
+
+    if cfg.get("resume"):
+        resume_dir = cfg.get("resume_dir") or cfg["checkpoint_dir"]
+        resume_name = cfg.get("resume_checkpoint", "latest")
+        if resume_name == "latest":
+            resume_name = _find_latest_checkpoint_name(resume_dir)
+        if resume_name:
+            print(f"Resuming from {resume_dir} ({resume_name})")
+            original_dir = trainer.checkpoint_dir
+            trainer.checkpoint_dir = resume_dir
+            trainer.load_checkpoint(resume_name)
+            trainer.checkpoint_dir = original_dir
+        else:
+            print(f"No checkpoints found in {resume_dir}. Starting fresh.")
 
     trainer.train(
         num_episodes=cfg["num_episodes"],

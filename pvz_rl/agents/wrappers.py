@@ -13,6 +13,16 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+from pvz_rl.sim.constants import COLS, ROWS, PlantType
+
+
+_SHOOTER_VALUES = {
+    int(PlantType.PEASHOOTER),
+    int(PlantType.SNOWPEA),
+    int(PlantType.CHERRYBOMB),
+    int(PlantType.REPEATER),
+}
+
 
 class FlattenDictObs(gym.ObservationWrapper):
     """Flatten the PvZSim dict observation into a single 1-D float32 vector."""
@@ -23,11 +33,37 @@ class FlattenDictObs(gym.ObservationWrapper):
         sample = env.observation_space.sample()
         self._keys = sorted(sample.keys())
         total = sum(np.prod(sample[k].shape) for k in self._keys)
-        self.observation_space = spaces.Box(-np.inf, np.inf, shape=(int(total),), dtype=np.float32)
+        self._row_feature_dim = ROWS * 3
+        self.observation_space = spaces.Box(
+            -np.inf, np.inf, shape=(int(total + self._row_feature_dim),), dtype=np.float32
+        )
 
     def observation(self, obs: dict) -> np.ndarray:
         parts = [obs[k].flatten().astype(np.float32) for k in self._keys]
-        return np.concatenate(parts)
+        row_features = self._row_threat_features(obs)
+        return np.concatenate([*parts, row_features])
+
+    def _row_threat_features(self, obs: dict) -> np.ndarray:
+        grid = obs.get("grid")
+        zombie_map = obs.get("zombie_map")
+        if grid is None or zombie_map is None:
+            return np.zeros(self._row_feature_dim, dtype=np.float32)
+
+        zombie_cells = zombie_map > 0
+        row_zombie_count = zombie_cells.sum(axis=1).astype(np.float32)
+        row_zombie_count = row_zombie_count / float(max(COLS, 1))
+
+        shooter_mask = np.isin(grid, list(_SHOOTER_VALUES))
+        row_shooter = shooter_mask.any(axis=1).astype(np.float32)
+
+        closest = np.full((ROWS,), float(max(COLS - 1, 1)), dtype=np.float32)
+        for r in range(ROWS):
+            cols = np.where(zombie_cells[r])[0]
+            if cols.size > 0:
+                closest[r] = float(cols.min())
+        row_closest_norm = closest / float(max(COLS - 1, 1))
+
+        return np.concatenate([row_zombie_count, row_shooter, row_closest_norm]).astype(np.float32)
 
 
 class ActionMaskWrapper(gym.Wrapper):

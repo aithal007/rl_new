@@ -22,12 +22,13 @@ from typing import Optional
 class ResidualBlock(nn.Module):
     """Simple residual MLP block: x + MLP(x)."""
 
-    def __init__(self, dim: int):
+    def __init__(self, dim: int, dropout: float = 0.1):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(dim, dim),
             nn.LayerNorm(dim),
             nn.SiLU(),
+            nn.Dropout(dropout),
             nn.Linear(dim, dim),
             nn.LayerNorm(dim),
         )
@@ -52,7 +53,7 @@ class PvZDualNet(nn.Module):
 
     def __init__(
         self,
-        obs_dim: int = 144,
+        obs_dim: int = 159,      # 144 base + 15 row features — MUST match env
         action_dim: int = 316,
         hidden_dim: int = 256,
         num_res_blocks: int = 4,
@@ -80,15 +81,16 @@ class PvZDualNet(nn.Module):
             nn.Linear(hidden_dim, action_dim),
         )
 
-        # Value head: outputs scalar V(s) (unbounded)
+        # Value head: outputs scalar V(s) bounded to [-1, 1]
         self.value_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.SiLU(),
             nn.Linear(hidden_dim // 2, 1),
+            nn.Tanh(),
         )
 
-        nn.init.uniform_(self.value_head[-1].weight, -0.01, 0.01)
-        nn.init.zeros_(self.value_head[-1].bias)
+        nn.init.uniform_(self.value_head[-2].weight, -0.01, 0.01)
+        nn.init.zeros_(self.value_head[-2].bias)
 
     def forward(
         self, obs: torch.Tensor, action_mask: Optional[torch.Tensor] = None
@@ -163,7 +165,7 @@ class DuelingDDQN(nn.Module):
 
     def __init__(
         self,
-        obs_dim: int = 144,
+        obs_dim: int = 159,
         action_dim: int = 316,
         hidden_dim: int = 256,
         num_layers: int = 3,
@@ -244,10 +246,113 @@ class DuelingDDQN(nn.Module):
             return int(np.random.randint(self.action_dim))
 
         self.eval()
+        device = next(self.parameters()).device
         with torch.no_grad():
-            obs_t = torch.FloatTensor(obs_np).unsqueeze(0)
+            if isinstance(obs_np, torch.Tensor):
+                obs_t = obs_np
+                if obs_t.dim() == 1:
+                    obs_t = obs_t.unsqueeze(0)
+                obs_t = obs_t.to(device)
+            else:
+                obs_t = torch.FloatTensor(obs_np).unsqueeze(0).to(device)
+
             mask_t = None
             if action_mask_np is not None:
-                mask_t = torch.BoolTensor(action_mask_np).unsqueeze(0)
+                if isinstance(action_mask_np, torch.Tensor):
+                    mask_t = action_mask_np
+                    if mask_t.dim() == 1:
+                        mask_t = mask_t.unsqueeze(0)
+                    mask_t = mask_t.to(device).bool()
+                else:
+                    mask_t = torch.BoolTensor(action_mask_np).unsqueeze(0).to(device)
+            q = self(obs_t, mask_t)
+            return int(q.argmax(dim=-1).item())
+
+
+class FactoredDDQN(nn.Module):
+    """Factored DDQN with separate plant and cell advantage heads.
+
+    Q(s, plant, cell) = V(s) + A_plant(s, plant) + A_cell(s, cell)
+    Outputs are flattened to match the discrete action space:
+      [noop] + [plant_0 cell_0 .. plant_0 cell_N .. plant_P cell_N]
+    """
+
+    def __init__(
+        self,
+        obs_dim: int = 159,
+        n_plants: int = 7,
+        n_cells: int = 45,
+        hidden_dim: int = 256,
+        num_layers: int = 3,
+    ):
+        super().__init__()
+        self.obs_dim = obs_dim
+        self.n_plants = n_plants
+        self.n_cells = n_cells
+        self.action_dim = 1 + n_plants * n_cells
+
+        layers = [nn.Linear(obs_dim, hidden_dim), nn.SiLU()]
+        for _ in range(num_layers - 1):
+            layers.extend([nn.Linear(hidden_dim, hidden_dim), nn.SiLU()])
+        self.features = nn.Sequential(*layers)
+
+        self.value_head = nn.Linear(hidden_dim, 1)
+        self.plant_adv_head = nn.Linear(hidden_dim, n_plants)
+        self.cell_adv_head = nn.Linear(hidden_dim, n_cells)
+        self.noop_head = nn.Linear(hidden_dim, 1)
+
+    def forward(
+        self, obs: torch.Tensor, action_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        features = self.features(obs)
+        value = self.value_head(features)
+
+        a_plant = self.plant_adv_head(features)
+        a_cell = self.cell_adv_head(features)
+        a_noop = self.noop_head(features)
+
+        q_place = value.unsqueeze(2) + a_plant.unsqueeze(2) + a_cell.unsqueeze(1)
+        q_place = q_place - q_place.mean(dim=(1, 2), keepdim=True)
+
+        q_noop = value + a_noop
+        q_flat = torch.cat([q_noop, q_place.reshape(obs.shape[0], -1)], dim=1)
+
+        if action_mask is not None:
+            q_flat = q_flat.masked_fill(~action_mask, -1e8)
+
+        return q_flat
+
+    def predict_action(
+        self,
+        obs_np: np.ndarray,
+        action_mask_np: Optional[np.ndarray] = None,
+        epsilon: float = 0.0,
+    ) -> int:
+        if np.random.random() < epsilon:
+            if action_mask_np is not None:
+                valid = np.where(action_mask_np)[0]
+                return int(np.random.choice(valid))
+            return int(np.random.randint(self.action_dim))
+
+        self.eval()
+        device = next(self.parameters()).device
+        with torch.no_grad():
+            if isinstance(obs_np, torch.Tensor):
+                obs_t = obs_np
+                if obs_t.dim() == 1:
+                    obs_t = obs_t.unsqueeze(0)
+                obs_t = obs_t.to(device)
+            else:
+                obs_t = torch.FloatTensor(obs_np).unsqueeze(0).to(device)
+
+            mask_t = None
+            if action_mask_np is not None:
+                if isinstance(action_mask_np, torch.Tensor):
+                    mask_t = action_mask_np
+                    if mask_t.dim() == 1:
+                        mask_t = mask_t.unsqueeze(0)
+                    mask_t = mask_t.to(device).bool()
+                else:
+                    mask_t = torch.BoolTensor(action_mask_np).unsqueeze(0).to(device)
             q = self(obs_t, mask_t)
             return int(q.argmax(dim=-1).item())

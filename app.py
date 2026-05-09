@@ -190,8 +190,9 @@ def record_video() -> tuple[str, str | None]:
 
     try:
         from pvz_rl.sim.env import PvZSimEnv
+        from pvz_rl.sim.constants import NUM_PLANT_TYPES, ROWS, COLS
         from pvz_rl.agents.wrappers import FlattenDictObs
-        from pvz_rl.mcts.networks import DuelingDDQN
+        from pvz_rl.mcts.networks import DuelingDDQN, FactoredDDQN
     except Exception as e:
         return f"Status: pvz_rl import failed: {str(e)}", None
 
@@ -199,6 +200,8 @@ def record_video() -> tuple[str, str | None]:
         _ensure_dirs()
         cfg = _load_config()
         difficulty = int(cfg.get("difficulty", 1))
+        hidden_dim = int(cfg.get("hidden_dim", 256))
+        q_arch = str(cfg.get("q_arch", "factored"))
         max_steps = int(cfg.get("max_steps_per_episode", 3000))
         fps = 30
 
@@ -214,7 +217,15 @@ def record_video() -> tuple[str, str | None]:
         obs_dim = int(obs.shape[0])
         action_dim = env.action_space.n
 
-        model = DuelingDDQN(obs_dim=obs_dim, action_dim=action_dim)
+        if q_arch == "factored":
+            model = FactoredDDQN(
+                obs_dim=obs_dim,
+                n_plants=NUM_PLANT_TYPES,
+                n_cells=ROWS * COLS,
+                hidden_dim=hidden_dim,
+            )
+        else:
+            model = DuelingDDQN(obs_dim=obs_dim, action_dim=action_dim, hidden_dim=hidden_dim)
         state = torch.load(ckpt, map_location=device)
         model.load_state_dict(state)
         model.to(device)

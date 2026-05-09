@@ -32,6 +32,12 @@ _MAX_HP = 4000.0
 _MAX_ZOMBIE_HP = 1500.0
 _MAX_COOLDOWN = 1500.0
 _PLANT_TYPES = [pt for pt in PlantType if pt != PlantType.NONE]
+_SHOOTER_VALUES = {
+    int(PlantType.PEASHOOTER),
+    int(PlantType.SNOWPEA),
+    int(PlantType.CHERRYBOMB),
+    int(PlantType.REPEATER),
+}
 
 
 class SimulatorWrapper:
@@ -135,7 +141,21 @@ class SimulatorWrapper:
                 c = max(0, min(COLS - 1, int(z.x)))
                 zombie_map[z.row, c] += z.hp / _MAX_ZOMBIE_HP
 
-        # Concatenate in sorted key order: cooldowns, grid, grid_hp, sun, wave_progress, zombie_map
+        zombie_cells = zombie_map > 0
+        row_zombie_count = zombie_cells.sum(axis=1).astype(np.float32)
+        row_zombie_count = row_zombie_count / float(max(COLS, 1))
+
+        shooter_mask = np.isin(grid, list(_SHOOTER_VALUES))
+        row_shooter = shooter_mask.any(axis=1).astype(np.float32)
+
+        closest = np.full((ROWS,), float(max(COLS - 1, 1)), dtype=np.float32)
+        for r in range(ROWS):
+            cols = np.where(zombie_cells[r])[0]
+            if cols.size > 0:
+                closest[r] = float(cols.min())
+        row_closest_norm = closest / float(max(COLS - 1, 1))
+
+        # Concatenate in sorted key order, then row features
         parts = [
             cooldowns.flatten(),
             grid.flatten(),
@@ -143,6 +163,9 @@ class SimulatorWrapper:
             sun.flatten(),
             wp.flatten(),
             zombie_map.flatten(),
+            row_zombie_count.flatten(),
+            row_shooter.flatten(),
+            row_closest_norm.flatten(),
         ]
         return np.concatenate(parts)
 
